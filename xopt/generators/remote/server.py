@@ -5,7 +5,6 @@ behind your own uvicorn/gunicorn setup. This is a minimal, single-process
 reference implementation: sessions live in memory and are lost on restart.
 """
 
-import json
 import logging
 import os
 import secrets
@@ -26,6 +25,7 @@ import xopt
 from xopt.errors import DataError
 from xopt.generator import Generator
 from xopt.generators import all_generator_names, get_generator_dynamic
+from xopt.generators.remote.serialization import state_json
 
 logger = logging.getLogger(__name__)
 
@@ -337,19 +337,6 @@ def replace_state(session_id: str, request: ReplaceStateRequest) -> SessionRespo
         session.generator = generator
         session.last_used_at = time.time()
     return SessionResponse(session_id=session_id, warnings=notices)
-
-
-def state_json(generator: Generator, include_model: bool = True) -> str:
-    """The generator's state as JSON with torch modules inline. With
-    `include_model=False` the top-level `model` is left out; other torch
-    modules (custom kernels, prior means) stay, since they are configuration
-    rather than a result of training."""
-    text = generator.to_json(serialize_torch=True, serialize_inline=True)
-    if include_model:
-        return text
-    state = json.loads(text)
-    state.pop("model", None)
-    return json.dumps(state)
 
 
 @router.get("/sessions/{session_id}/state")

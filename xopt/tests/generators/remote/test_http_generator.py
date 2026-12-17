@@ -45,7 +45,7 @@ import torch
 
 from gest_api.vocs import VOCS
 
-from xopt.errors import XoptError
+from xopt.errors import DataError, XoptError
 from xopt.generator import Generator
 from xopt.generators.bayesian.bax.algorithms import GridOptimize
 from xopt.generators.bayesian.bax_generator import BaxGenerator
@@ -434,6 +434,8 @@ class TestHTTPGeneratorRandom:
 
         # ingest appends, assigning data replaces: check both paths
         generator.add_data(sent.iloc[:2])
+        assert generator._session_id is None
+        generator.pull()
         check(remote(), sent.iloc[:2])
         generator.data = sent
         check(remote(), sent)
@@ -460,7 +462,8 @@ class TestHTTPGeneratorRandom:
         assert remote["y1"].tolist() == [1.0, 2.0, 3.0]
         copied.finalize()
 
-    def test_failed_initial_push_drops_the_session(self, in_process_server):
+    @pytest.mark.parametrize("error", [XoptError, DataError, TypeError])
+    def test_failed_initial_push_drops_the_session(self, in_process_server, error):
         """If the client's data can't be sent to a new session, the session is
         not kept: otherwise later calls would run against a server missing it."""
         server, generator = in_process_server
@@ -471,11 +474,11 @@ class TestHTTPGeneratorRandom:
 
         def failing_request(method, path, **kwargs):
             if method == "PUT" and path.endswith("/data"):
-                raise XoptError("simulated network failure")
+                raise error("simulated network failure")
             return real_request(method, path, **kwargs)
 
         generator._request = failing_request
-        with pytest.raises(XoptError, match="simulated"):
+        with pytest.raises(error, match="simulated"):
             generator.generate(1)
         assert generator._session_id is None
         assert len(server._sessions) == 0, "orphaned session left on the server"
@@ -561,7 +564,7 @@ class TestHTTPGeneratorRandom:
 
 
 class TestHTTPGeneratorExtraMethods:
-    def test_visualize_model_passthrough(self, server_url):
+    def test_visualize_model_snapshot(self, server_url):
         generator = HTTPGenerator(
             base_url=server_url,
             api_key=SERVER_TOKEN,
@@ -576,13 +579,13 @@ class TestHTTPGeneratorExtraMethods:
         # triggers model training server-side
         generator.generate(1)
 
-        fig, ax = generator.visualize_model()
+        fig, ax = generator.pull().visualize_model()
         assert fig is not None
         assert ax is not None
 
         generator.finalize()
 
-    def test_passthrough_reflects_latest_remote_state(self, server_url):
+    def test_snapshot_reflects_latest_remote_state(self, server_url):
         generator = HTTPGenerator(
             base_url=server_url,
             api_key=SERVER_TOKEN,
@@ -595,11 +598,10 @@ class TestHTTPGeneratorExtraMethods:
         generator.ingest(data.to_dict(orient="records"))
 
         generator.generate(1)
-        # passthrough attribute access (not `.pull()`) must not cache a stale mirror
-        assert len(generator.computation_time) == 1
+        assert len(generator.pull().computation_time) == 1
 
         generator.generate(1)
-        assert len(generator.computation_time) == 2
+        assert len(generator.pull().computation_time) == 2
 
         generator.finalize()
 
@@ -616,8 +618,7 @@ class TestHTTPGeneratorExtraMethods:
         generator.ingest(data.to_dict(orient="records"))
         generator.generate(1)
 
-        # triggers a pull(), replacing `generator.generator` with the fitted mirror
-        generator.visualize_model()
+        generator.pull()
 
         dumped = json.loads(
             generator.to_json(serialize_torch=True, serialize_inline=True)
@@ -668,9 +669,9 @@ class TestHTTPGeneratorBax:
         assert len(points) == 1
         assert 0 <= points[0]["x"] <= 2 * np.pi
 
-        # BayesianGenerator.visualize_model still works through the passthrough
+        # BayesianGenerator.visualize_model still works through the snapshot
         # for a BAX-specific (no-objective, custom `algorithm` field) generator
-        fig, ax = generator.visualize_model()
+        fig, ax = generator.pull().visualize_model()
         assert fig is not None
         assert ax is not None
 
@@ -718,9 +719,8 @@ class TestHTTPGeneratorPriorMean:
         points = generator.generate(1)
         assert len(points) == 1
 
-        # extra-method passthrough pulls the fitted model back across the wire
-        # (torch.save/pickle round trip), including the custom prior mean module
-        fig, ax = generator.visualize_model()
+        # Fetch the fitted model and custom prior mean together.
+        fig, ax = generator.pull().visualize_model()
         assert fig is not None
         assert ax is not None
 
@@ -1174,40 +1174,17 @@ def _dumped_turbo_center(tmp_path):
     return config["generator"]["generator"]["turbo_controller"]["center_x"]
 
 
-class TestHTTPGeneratorPullOnDump:
-    def test_automatic_dump_matches_server_state(self, server_url, tmp_path):
+class TestHTTPGeneratorCheckpoint:
+    def test_dump_uses_local_snapshot(self, server_url, tmp_path):
         X = _turbo_xopt(server_url, tmp_path, api_key=SERVER_TOKEN)
         X.random_evaluate(3)
         X.step()
-
-        # TuRBO state only changes server-side; the dump must still include it
-        center = _dumped_turbo_center(tmp_path)
-        assert center is not None
-        assert center == X.generator.generator.turbo_controller.center_x
-
-        X.generator.finalize()
-
-    def test_pull_on_dump_disabled_keeps_last_copy(self, server_url, tmp_path):
-        X = _turbo_xopt(server_url, tmp_path, api_key=SERVER_TOKEN, pull_on_dump=False)
-        X.random_evaluate(3)
-        X.step()
-
         assert _dumped_turbo_center(tmp_path) is None
-
+        snapshot = X.generator.pull(include_model=False)
+        X.dump()
+        assert snapshot.turbo_controller.center_x is not None
+        assert _dumped_turbo_center(tmp_path) == snapshot.turbo_controller.center_x
         X.generator.finalize()
-
-    def test_unreachable_server_warns_and_still_dumps(self, server_url, tmp_path):
-        X = _turbo_xopt(server_url, tmp_path, api_key=SERVER_TOKEN)
-        X.random_evaluate(3)
-        X.step()
-
-        X.generator.base_url = "http://127.0.0.1:1"
-        (tmp_path / "dump.yaml").unlink()
-        with pytest.warns(UserWarning, match="could not pull"):
-            X.dump()
-        assert (tmp_path / "dump.yaml").exists()
-
-        X.generator._session_id = None
 
     def test_checkpoint_restores_into_new_session_and_continues(
         self, server_url, tmp_path
@@ -1222,6 +1199,8 @@ class TestHTTPGeneratorPullOnDump:
         X.random_evaluate(3)
         X.step()
         X.step()
+        X.generator.pull(include_model=False)
+        X.dump()
         n_before = len(X.data)
         old_session = X.generator._session_id
 
@@ -1237,17 +1216,14 @@ class TestHTTPGeneratorPullOnDump:
             X.generator.generate(1)
         X.generator._session_id = None
 
-        # loading contacts the server, so the token has to be in place first
-        with pytest.raises(XoptError, match="401"):
-            Xopt.from_dict(yaml.safe_load((tmp_path / "dump.yaml").read_text()))
-        config["generator"]["api_key"] = SERVER_TOKEN
-        X2 = Xopt.from_dict(config)
-
+        X2 = Xopt.from_file(str(tmp_path / "dump.yaml"))
         assert len(X2.data) == n_before
-        assert X2.generator._session_id not in (None, old_session)
+        assert X2.generator._session_id is None
+        X2.generator.api_key = SERVER_TOKEN
         turbo_keys = ("center_x", "length", "best_value")
         local_turbo = X2.generator.generator.turbo_controller
         remote_turbo = X2.generator.pull().turbo_controller
+        assert X2.generator._session_id not in (None, old_session)
         for key in turbo_keys:
             assert getattr(local_turbo, key) == dumped_turbo[key]
             assert getattr(remote_turbo, key) == dumped_turbo[key]
@@ -1305,8 +1281,6 @@ def test_pull_maps_cuda_model_to_cpu(monkeypatch):
 
 
 def test_pull_reconstruction_failure_is_xopt_error(monkeypatch):
-    """Any failure while rebuilding the pulled state is an XoptError, so
-    `sync_for_dump()` falls back to the last copy instead of breaking the dump."""
     client = HTTPGenerator(
         base_url="http://127.0.0.1:1",
         generator=RandomGenerator(vocs=RANDOM_VOCS),
@@ -1318,67 +1292,32 @@ def test_pull_reconstruction_failure_is_xopt_error(monkeypatch):
 
     with pytest.raises(XoptError, match="failed to rebuild"):
         client.pull()
-    with pytest.warns(UserWarning, match="could not pull"):
-        client.sync_for_dump()
 
 
 class TestHTTPGeneratorSync:
     """Behaviour agreed for the remote generator: the server owns the generator
     and the client owns the data; the client survives losing its session."""
 
-    def test_delegation_never_contacts_server_for_unknown_names(
-        self, in_process_server
-    ):
-        server, generator = in_process_server
-        assert hasattr(generator, "nonexistent_attribute") is False
-        # a property of this class that fails internally is not delegated either
-        with pytest.raises(AttributeError):
-            generator.is_done
-        assert generator._session_id is None, "a probe must not create a session"
-
-        generator.generate(1)
-        pulls = []
-        real_pull = HTTPGenerator.pull
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                HTTPGenerator,
-                "pull",
-                lambda self, *a, **k: pulls.append(1) or real_pull(self, *a, **k),
-            )
-            assert hasattr(generator, "nonexistent_attribute") is False
-            with pytest.raises(AttributeError):
-                generator.is_done
-        assert pulls == [], "a probe must not pull"
-
-    def test_delegation_pulls_once_per_step(self, in_process_app, monkeypatch):
+    def test_attribute_reads_are_local(self, in_process_app, monkeypatch):
         from xopt.generators.bayesian.upper_confidence_bound import (
             UpperConfidenceBoundGenerator,
         )
 
-        server, wrap = in_process_app
+        _, wrap = in_process_app
         generator = wrap(UpperConfidenceBoundGenerator(vocs=BO_VOCS))
-        generator.ingest(
-            [{"x": 0.1, "y": 1.0}, {"x": 0.5, "y": 0.2}, {"x": 0.9, "y": 0.7}]
-        )
+        generator.ingest([{"x": 0.1, "y": 1.0}, {"x": 0.5, "y": 0.2}])
         generator.generate(1)
 
-        pulls = []
-        real_pull = HTTPGenerator.pull
+        def unexpected_request(*args, **kwargs):
+            pytest.fail("reading a snapshot contacted the server")
 
-        def counting_pull(self, *args, **kwargs):
-            pulls.append(1)
-            return real_pull(self, *args, **kwargs)
+        with monkeypatch.context() as guard:
+            guard.setattr(generator, "_request", unexpected_request)
+            assert generator.generator.model is None
+            assert not hasattr(generator, "model")
+            assert not hasattr(generator, "visualize_model")
 
-        monkeypatch.setattr(HTTPGenerator, "pull", counting_pull)
-        generator.model
-        generator.computation_time
-        generator.beta
-        assert len(pulls) == 1
-        generator.generate(1)
-        generator.model
-        assert len(pulls) == 2
-
-    def test_editing_the_mirror_warns_until_pushed(self, in_process_app):
+    def test_editing_the_mirror_is_local_until_pushed(self, in_process_app):
         from xopt.generators.bayesian.upper_confidence_bound import (
             UpperConfidenceBoundGenerator,
         )
@@ -1391,8 +1330,7 @@ class TestHTTPGeneratorSync:
         generator.generate(1)
 
         generator.generator.beta = 0.5
-        with pytest.warns(UserWarning, match="call `push\\(\\)`"):
-            generator.generate(1)
+        generator.generate(1)
         assert server._sessions[generator._session_id].generator.beta == 2.0
 
         generator.push()
@@ -1542,7 +1480,9 @@ class TestHTTPGeneratorSync:
         assert generator._session_id is None
         assert not server._sessions, "created sessions were cleaned up"
 
-    def test_push_and_slim_pull_keep_custom_torch_modules(self, in_process_app):
+    def test_push_and_slim_pull_keep_custom_torch_modules(
+        self, in_process_app, monkeypatch
+    ):
         """Leaving the model out must not also drop kernels and prior means."""
         from gpytorch.kernels import PeriodicKernel, ScaleKernel
 
@@ -1565,7 +1505,20 @@ class TestHTTPGeneratorSync:
         )
         generator.generate(1)
 
+        live = server._sessions[generator._session_id].generator
+        fitted = live.model
+        assert fitted is not None
+        import xopt.pydantic as serialization
+
+        encode = serialization.encode_torch_module
+
+        def check_module(module):
+            assert module is not fitted, "slim pull serialized the fitted model"
+            return encode(module)
+
+        monkeypatch.setattr(serialization, "encode_torch_module", check_module)
         generator.pull(include_model=False)
+        assert live.model is fitted
         assert generator.generator.model is None
         assert isinstance(
             generator.generator.gp_constructor.covar_modules["y"], ScaleKernel
@@ -1613,7 +1566,8 @@ class TestHTTPGeneratorSync:
         generator.generator.beta = 0.7
         assert stale_warnings(generator.push) == []
 
-    def test_recovery_does_not_apply_unpushed_edits(self, in_process_app):
+    @pytest.mark.parametrize("pull_first", [True, False])
+    def test_recovery_does_not_apply_unpushed_edits(self, in_process_app, pull_first):
         from xopt.generators.bayesian.upper_confidence_bound import (
             UpperConfidenceBoundGenerator,
         )
@@ -1624,7 +1578,8 @@ class TestHTTPGeneratorSync:
             [{"x": 0.1, "y": 1.0}, {"x": 0.5, "y": 0.2}, {"x": 0.9, "y": 0.7}]
         )
         generator.generate(1)
-        generator.pull()
+        if pull_first:
+            generator.pull()
 
         generator.generator.beta = 0.9  # edited, not pushed
         server._sessions.clear()
@@ -1633,59 +1588,27 @@ class TestHTTPGeneratorSync:
             generator.generate(1)
         messages = [str(w.message) for w in caught]
         assert any("session is gone" in m for m in messages)
-        assert any("not sent to the server" in m for m in messages), (
-            "the pending edit is still reported"
-        )
         assert server._sessions[generator._session_id].generator.beta == 2.0
         assert generator.generator.beta == 0.9, "the local edit is still pending"
 
-    def test_edit_warning_survives_a_data_assignment(self, in_process_app):
+    def test_finalize_forgets_recovery_state(self, in_process_app):
         from xopt.generators.bayesian.upper_confidence_bound import (
             UpperConfidenceBoundGenerator,
         )
 
         server, wrap = in_process_app
-        generator = wrap(UpperConfidenceBoundGenerator(vocs=BO_VOCS))
-        generator.ingest(
-            [{"x": 0.1, "y": 1.0}, {"x": 0.5, "y": 0.2}, {"x": 0.9, "y": 0.7}]
-        )
-        generator.generate(1)
-        generator.generator.beta = 0.5
-        # what Xopt.reset_data()/remove_data() do: re-runs the wrapper's validators
-        generator.data = generator.data
-        with pytest.warns(UserWarning, match="not sent to the server"):
-            generator.generate(1)
-
-    def test_edit_warning_fires_once_and_pull_clears_it(self, in_process_app):
-        from xopt.generators.bayesian.upper_confidence_bound import (
-            UpperConfidenceBoundGenerator,
-        )
-
-        server, wrap = in_process_app
-        generator = wrap(UpperConfidenceBoundGenerator(vocs=BO_VOCS))
-        generator.ingest(
-            [{"x": 0.1, "y": 1.0}, {"x": 0.5, "y": 0.2}, {"x": 0.9, "y": 0.7}]
-        )
-        generator.generate(1)
-
-        def edit_warnings(action):
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                action()
-            return [w for w in caught if "not sent to the server" in str(w.message)]
-
-        generator.generator.beta = 0.5
-        assert len(edit_warnings(lambda: generator.generate(1))) == 1
-        assert edit_warnings(lambda: generator.generate(1)) == [], "once per edit"
-
-        generator.generator.beta = 0.6
+        generator = wrap(UpperConfidenceBoundGenerator(vocs=BO_VOCS, beta=2.0))
         generator.pull()
-        assert edit_warnings(lambda: generator.generate(1)) == [], "pull discards"
+        generator.finalize()
+        generator.generator.beta = 0.5
+        generator.ingest([{"x": 0.1, "y": 1.0}])
+        assert server._sessions[generator._session_id].generator.beta == 0.5
+        with pytest.raises(ValueError, match="finalize"):
+            generator.generator = ExpectedImprovementGenerator(vocs=BO_VOCS)
 
     def test_remote_data_error_is_a_data_error(self, in_process_server):
         """Xopt(strict=False) only tolerates DataError; the server tags it so
         the client raises the same type a local generator would."""
-        from xopt.errors import DataError
 
         server, generator = in_process_server
         generator.generate(1)
@@ -1761,10 +1684,9 @@ class TestHTTPGeneratorSync:
 
         generator.pull(include_model=False)
         assert generator.generator.model is None
-        # the slim copy must not be served for attribute access
-        assert generator.model is not None
+        assert generator.pull().model is not None
 
-    def test_dump_without_serialize_torch_skips_the_model(
+    def test_automatic_dump_never_fetches_state(
         self, in_process_app, tmp_path, monkeypatch
     ):
         from xopt import Xopt
@@ -1794,10 +1716,10 @@ class TestHTTPGeneratorSync:
         monkeypatch.setattr(X.generator, "_request", spy)
         X.random_evaluate(3)
         X.step()
-        assert requested and set(requested) == {"false"}
+        assert not requested
         X.serialize_torch = True
         X.step()
-        assert requested[-1] == "true"
+        assert not requested
         X.generator.finalize()
 
     def test_server_warns_about_cuda_on_a_cpu_host(self, in_process_app, monkeypatch):
@@ -1827,7 +1749,9 @@ class TestHTTPGeneratorSync:
         ):
             generator.push()
 
-    def test_replacing_the_wrapped_generator_warns_until_pushed(self, in_process_app):
+    def test_replacing_the_wrapped_generator_is_local_until_pushed(
+        self, in_process_app
+    ):
         from xopt.generators.bayesian.upper_confidence_bound import (
             UpperConfidenceBoundGenerator,
         )
@@ -1839,12 +1763,8 @@ class TestHTTPGeneratorSync:
         )
         generator.generate(1)
         generator.pull()
-        assert generator._full_pull_step == 1
-
         generator.generator = UpperConfidenceBoundGenerator(vocs=BO_VOCS, beta=9.0)
-        assert generator._full_pull_step is None, "a new local config is not pulled"
-        with pytest.warns(UserWarning, match="not sent to the server"):
-            generator.generate(1)
+        generator.generate(1)
         assert server._sessions[generator._session_id].generator.beta != 9.0
         generator.push()
         assert server._sessions[generator._session_id].generator.beta == 9.0
@@ -1868,22 +1788,12 @@ class TestHTTPGeneratorSync:
         generator.generate(1)
         assert server._sessions[generator._session_id].generator.beta == 9.0
 
-        # on recovery: likewise
+        # A replacement during an active session is pending until push().
         generator.generator = UpperConfidenceBoundGenerator(vocs=BO_VOCS, beta=5.0)
         server._sessions.clear()
         with pytest.warns(UserWarning, match="initial configuration"):
             generator.generate(1)
-        assert server._sessions[generator._session_id].generator.beta == 5.0
-
-    def test_delegation_before_a_session_reads_the_local_copy(self, in_process_app):
-        from xopt.generators.bayesian.upper_confidence_bound import (
-            UpperConfidenceBoundGenerator,
-        )
-
-        server, wrap = in_process_app
-        generator = wrap(UpperConfidenceBoundGenerator(vocs=BO_VOCS, beta=0.3))
-        assert generator.beta == 0.3
-        assert generator._session_id is None
+        assert server._sessions[generator._session_id].generator.beta == 9.0
 
     def test_replace_state_on_a_closed_session_is_404(self, in_process_server):
         from fastapi import HTTPException

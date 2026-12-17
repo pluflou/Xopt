@@ -150,20 +150,17 @@ The server owns the generator and the client owns the data.
   sent to the server and candidates come back. The server's copy of the data
   matches the client generator's: when the server can't be reached, the step
   fails with an error and neither copy gains the row.
-- **Inspecting the model.** `pull()` returns a local copy of the server's
-  generator, including the fitted model. Attributes that only the wrapped
-  generator has, such as `X.generator.visualize_model()` or
-  `X.generator.model`, pull once per step and then reuse the copy. Plotting and
-  model evaluation on the copy run on the client.
-- **Changing a setting mid-run.** The copy is read-only. Assigning to it, for
-  example `X.generator.generator.beta = 0.5`, changes nothing on the server and
-  the next step warns, once per edit. `X.generator.push()` sends the copy's
-  configuration to the server, which keeps its data, drops the fitted model and
-  retrains on the next step. The configuration includes optimizer state such as
-  a TuRBO trust region, so `push()` warns when the copy has not been pulled
-  since the last step: pull first to keep that state. Assigning a whole new
-  generator to `X.generator.generator` is treated the same way as an edit.
-  `CloudpickleHTTPGenerator` does not support `push()`.
+- **Inspecting the model.** Call `snapshot = X.generator.pull()` to fetch
+  a local copy of the running generator. Use `snapshot.visualize_model()` or
+  `snapshot.model` on that copy. Later steps leave it unchanged until you
+  pull again. The wrapper no longer forwards attribute access.
+- **Changing a setting mid-run.** Call `snapshot = X.generator.pull()` first
+  to preserve optimizer state such as a TuRBO trust region. Edit the snapshot
+  (for example, `snapshot.beta = 0.5`), then call `X.generator.push()`.
+  The server keeps its data and retrains the model on the next step.
+  Edits stay local until pushed. Pulling again discards pending edits.
+  Finalize before switching generator classes. The cloudpickle wrapper
+  requires a new session for configuration changes.
 - **Ending a session.** Call `X.generator.finalize()` to free the session on
   the server. The server keeps running for other sessions.
 - **Errors.** A failed request raises `XoptError` with the HTTP status and the
@@ -180,16 +177,10 @@ Sessions live in the server's memory. After a restart (a crash, a redeploy, a
 pod eviction) the server no longer knows the client's session. The client
 notices on its next request, creates a new session from the configuration the
 server last had and all of the client's data, warns, and carries on. Field
-edits that were not pushed stay pending. A whole generator assigned to
-`X.generator.generator` and not yet pushed is used as is, since the server
-never had an earlier version of it. The warning says which state it resumed
-from:
-
-- after a `pull()` or `push()`, including the automatic pull before a dump
-  with `pull_on_dump=True`, the state the server had at that point, including
-  a TuRBO trust region,
-- otherwise the initial configuration, in which case state the server built up
-  since is lost and the warning says so.
+edits that were not pushed stay pending with the standard HTTP wrapper.
+It restores the last configuration accepted at session creation or saved by
+an explicit `push()` or `pull()`. Optimizer changes since then are lost.
+The cloudpickle wrapper recreates a session from the current local copy.
 
 `recover_session=False` on the wrapper raises `XoptError` instead. The client
 recreates the session at most once per request, so a server that forgets the
@@ -238,12 +229,13 @@ finally:
 
 In a notebook, call `X.generator.finalize()` before re-creating the generator.
 
-**Inspecting the model.** In a notebook you call `X.generator.pull()` or
-`X.generator.visualize_model()` whenever you want to look at the model. In a
-script, pull once at the end, before `finalize()`, and save what you need:
+**Inspecting the model.** Pull before finalizing. To inspect the final
+model, put these lines after the loop inside the `try` block above.
+Calling `pull()` after `X.run()` starts a new session.
 
 ```python
-fig, ax = X.generator.visualize_model()
+snapshot = X.generator.pull()
+fig, ax = snapshot.visualize_model()
 fig.savefig("model.png")
 ```
 
@@ -252,40 +244,29 @@ NaN and inf from failed evaluations. Timestamps arrive as ISO strings. `api_key`
 is never written to dump files and does not appear when the generator is
 displayed.
 
-**Dumps and the server's state.** The client holds a copy of the generator
-that is only as recent as the last `pull()`. To keep dumps in step with the
-server, `X.dump()`, including the automatic dump after every step when
-`xopt_dump_file` is set, pulls the latest state first. This matters for
-generators that carry state between steps, such as TuRBO trust regions.
+**Saving a checkpoint.** Dumps, including automatic per-step dumps, save
+local data and the current local configuration. They never fetch remote
+state. To checkpoint a TuRBO trust region or other optimizer state, explicitly
+refresh the copy just before saving. The standard HTTP wrapper can omit the
+fitted model. Cloudpickle always transfers the full snapshot.
 
-- If the server can't be reached within `dump_pull_timeout` (default 10 s),
-  the dump is still written from the last pulled copy, with a warning.
-- The pull leaves out the fitted model unless `X.serialize_torch` is `True`,
-  since the dump drops it anyway. Custom kernels and prior means are
-  configuration and are always included.
-- Set `pull_on_dump=False` on the wrapper to skip the pull. Dumps then contain
-  the last pulled copy, and so does the session recreated after a server
-  restart (see [Server restarts](#server-restarts)).
-- **`X.yaml()`, `X.json()` and displaying `X` in a notebook do not pull.** They
-  show the last pulled copy, which can be out of date. Call
-  `X.generator.pull()` first if you need the current state, or save with
-  `X.dump()`.
+```python
+X.generator.pull(include_model=X.serialize_torch)
+X.dump()
+```
 
-**Reloading a dump.** A dump can be loaded again to continue the run in a
-new session on the server. Loading contacts the server: if the dump contains
-data, it is sent to the server while the Xopt object is being validated, so
-the server must be running and the token must already be in the config. The
-token isn't saved, so add it to the loaded dict before calling `from_dict`.
-`Xopt.from_yaml(open("dump.yaml"))` on its own fails with a `401`:
+**Reloading a dump.** Loading observations is offline. Set the token
+before the first remote operation, which creates a new session and uploads
+the restored data. Remove the obsolete `pull_on_dump` and `dump_pull_timeout`
+settings from older configurations.
 
 ```python
 import os
-import yaml
 from xopt import Xopt
 
-config = yaml.safe_load(open("dump.yaml"))
-config["generator"]["api_key"] = os.environ["XOPT_HTTP_GENERATOR_TOKEN"]
-X = Xopt.from_dict(config)
+X = Xopt.from_file("dump.yaml")
+X.generator.api_key = os.environ["XOPT_HTTP_GENERATOR_TOKEN"]
+X.step()
 ```
 
 The evaluator function is saved by import path. A function defined in the
@@ -293,9 +274,6 @@ notebook or script itself is saved as `__main__.<name>`, so after a kernel
 restart or in a new process, define it again (run that cell) before loading,
 or the load fails with `module '__main__' has no attribute '<name>'`. The
 same holds for any other callable in the config, such as a custom objective.
-
-To just look at the data without contacting the server, read the file
-directly: `yaml.safe_load(open("dump.yaml"))["data"]`.
 
 By default, dumps leave out PyTorch modules such as custom kernels and prior
 means, so a reloaded generator quietly falls back to the default model. To
@@ -443,10 +421,8 @@ Known gaps, each with what fails today and what is missing.
   `MultiFidelityGenerator` itself. Missing: that fix, and a decision upstream
   on serializing `cost_function` by import path, as evaluators are.
 - **Sequential and evolutionary generators** (extremum seeking, RCDS,
-  Nelder-Mead, scipy, NSGA2). Rejected at wrap time. Reloading a dump feeds the data back through `ingest`
-  as new observations, which they reject or double-count, and part of their
-  state lives in private attributes that are never serialized. Missing: a
-  `set_data` path from client to server, and that state in serializable fields.
+  Nelder-Mead, scipy, NSGA2). Rejected at wrap time.
+  They need a way to restore private optimizer state alongside the data.
 - **dtypes on the server.** Nullable `Int64`/`boolean` columns with NA and
   datetime columns change dtype on the server (values are preserved). Dump
   files have the same 10-decimal rounding of `data` that the wire format used

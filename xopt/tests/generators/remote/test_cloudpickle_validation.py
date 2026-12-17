@@ -14,8 +14,7 @@ from xopt.generators.remote.cloudpickle import CloudpickleHTTPGenerator
 
 
 def test_cloudpickle_client_rejects_non_generator_response():
-    """The client must reject an unexpected deserialized object, as an XoptError
-    so that sync_for_dump() can fall back to the last pulled copy."""
+    """The client must reject an unexpected deserialized object, as an XoptError."""
     payload = base64.b64encode(cloudpickle.dumps({"not": "a generator"})).decode()
 
     client = CloudpickleHTTPGenerator.model_construct()
@@ -68,8 +67,3 @@ def test_cloudpickle_client_cannot_push():
     )
     with pytest.raises(NotImplementedError, match="cannot push"):
         client.push()
-    # the edit warning must not tell cloudpickle users to call push()
-    assert "push()" not in client._apply_edit_hint()
-    assert "finalize()" in client._apply_edit_hint()
-    # a recovered cloudpickle session is recreated from the pickled copy
-    assert client._session_state() == {}

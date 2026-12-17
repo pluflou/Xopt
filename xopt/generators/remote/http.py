@@ -3,6 +3,7 @@
 import json
 import logging
 import warnings
+from copy import deepcopy
 from typing import Any, ClassVar, Optional
 
 import numpy as np
@@ -20,6 +21,7 @@ from pydantic import (
 from xopt.errors import DataError, XoptError
 from xopt.generator import Generator, StateOwner
 from xopt.generators import get_generator_dynamic
+from xopt.generators.remote.serialization import state_json
 
 logger = logging.getLogger(__name__)
 
@@ -53,23 +55,6 @@ _JSON_HEADERS = {"Content-Type": "application/json"}
 def _body(key: str, data: Optional[pd.DataFrame]) -> dict[str, Any]:
     """`requests` kwargs for a JSON body of records."""
     return {"data": _records_json(key, data), "headers": _JSON_HEADERS}
-
-
-def _config_state(generator: Generator) -> dict[str, Any]:
-    """The generator's state with torch modules inline but without the fitted
-    `model`: what `push()` sends and what a recovered session is built from.
-    Custom kernels and prior means are configuration and stay in."""
-    state = json.loads(generator.to_json(serialize_torch=True, serialize_inline=True))
-    state.pop("model", None)
-    return state
-
-
-def _fingerprint(generator: Generator) -> str:
-    """The settings of `generator` as a string, to detect local edits that were
-    not pushed. Torch modules are left out: pickling them fails for classes
-    defined in a notebook (which only cloudpickle can send), and an edit to a
-    kernel's hyperparameters is not a configuration change."""
-    return generator.to_json(serialize_torch=False)
 
 
 class _TransientError(XoptError):
@@ -121,8 +106,8 @@ def _reject_unsupported(generator: Generator) -> None:
     the server. See the user guide, "Limitations and next steps"."""
     if isinstance(generator, StateOwner):
         raise ValueError(
-            f"{type(generator).__name__} cannot run remotely yet: reloading a dump "
-            "re-ingests its data and its private state is not serialized"
+            f"{type(generator).__name__} cannot run remotely yet: "
+            "its private optimizer state is not serialized"
         )
     if getattr(generator, "custom_objective", None) is not None:
         raise ValueError(
@@ -155,29 +140,17 @@ class HTTPGenerator(Generator):
     Generator that proxies `suggest`/`ingest` to a wrapped generator running
     in a session on a remote `xopt.generators.remote.server` instance.
 
-    The server owns the generator. `generator` holds the configuration sent
-    when the session is created and, after `pull()`, a read-only copy of the
-    server's state including the fitted model. The server reconstructs the
-    class by `generator.name` from its registry; no pickled object crosses
-    the wire. Assigning a field on the copy warns, because it changes nothing
-    on the server until `push()` sends it.
-
-    The client owns the data. `data` is pushed to the server on every
-    `add_data` and whenever it is replaced, and a new session always starts
-    from the data the client holds. If the server forgets the session (a
-    restart), the next call recreates it from the last pulled copy and the
-    local data, with a warning.
-
-    Attributes of the wrapped generator class that this class lacks, such as
-    `visualize_model`, resolve against a fresh `pull()`.
+    The server owns the running generator. The client owns the observations
+    and a local configuration. Use pull() to replace that configuration with
+    a snapshot, and push() to apply local edits to an active HTTP session.
+    Reading attributes, dumping and reloading never contact the server.
     """
 
     name: ClassVar[str] = "http"
 
     base_url: str = Field(description="base URL of the remote generator server")
     generator: SerializeAsAny[Generator] = Field(
-        description="generator to run remotely; also mirrors the latest "
-        "pulled remote state after suggest/ingest/pull calls"
+        description="local configuration or last explicitly pulled snapshot"
     )
     api_key: Optional[str] = Field(
         default=None,
@@ -201,33 +174,13 @@ class HTTPGenerator(Generator):
         description="timeout in seconds for full-state pulls (may include a "
         "serialized fitted model)",
     )
-    pull_on_dump: bool = Field(
-        default=True,
-        description="pull the latest remote state before Xopt.dump() writes a "
-        "dump file, so the dump matches the server",
-    )
-    dump_pull_timeout: float = Field(
-        default=10.0,
-        description="timeout in seconds for the pull before a dump; if it fails, "
-        "the dump is written from the last pulled copy with a warning",
-    )
 
     _session_id: Optional[str] = PrivateAttr(default=None)
     _http: requests.Session = PrivateAttr(default_factory=requests.Session)
     _syncing: bool = PrivateAttr(default=False)
-    # set while `generator` is replaced by this class, so the assignment warning
-    # in `_warn_on_mirror_edit` only fires for user edits
-    _updating_mirror: bool = PrivateAttr(default=False)
     _steps: int = PrivateAttr(default=0)
-    # step count at the last pull that included the model; delegated attribute
-    # access reuses the mirror while this equals `_steps`
-    _full_pull_step: Optional[int] = PrivateAttr(default=None)
-    # the configuration the server is known to have: set by pull() and push(),
-    # used to recreate a lost session and to describe what it resumed from
     _synced_state: Optional[dict[str, Any]] = PrivateAttr(default=None)
     _synced_at_step: Optional[int] = PrivateAttr(default=None)
-    _fingerprint: Optional[str] = PrivateAttr(default=None)
-    _recovering: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -270,8 +223,6 @@ class HTTPGenerator(Generator):
                 "`vocs` of the HTTPGenerator and of the wrapped generator differ"
             )
         _reject_unsupported(self.generator)
-        if self._fingerprint is None:
-            self._fingerprint = _fingerprint(self.generator)
         return self
 
     @field_serializer("generator")
@@ -293,7 +244,7 @@ class HTTPGenerator(Generator):
             copied = super().__deepcopy__(memo)
         finally:
             private["_http"] = http
-        copied._session_id = None
+        copied._reset_session()
         copied._http = requests.Session()
         return copied
 
@@ -309,17 +260,10 @@ class HTTPGenerator(Generator):
             if value is not None and not isinstance(value, pd.DataFrame):
                 value = pd.DataFrame(value)
             self._push_full_data(value)
+        if name == "generator" and self._session_id is not None:
+            if type(value) is not type(self.generator):
+                raise ValueError("finalize the session before changing generator class")
         super().__setattr__(name, value)
-        if name == "generator" and not getattr(self, "_updating_mirror", False):
-            # a new local configuration, not yet on the server: it is what a new
-            # session is built from, and until pushed the live session differs
-            self._full_pull_step = None
-            self._synced_state = None
-            self._synced_at_step = None
-            if self._fingerprint is not None and self._session_id is not None:
-                self._fingerprint = ""  # differs from any real fingerprint
-            else:
-                self._fingerprint = _fingerprint(value)
 
     def _url(self, path: str) -> str:
         return f"{self.base_url.rstrip('/')}{path}"
@@ -360,19 +304,15 @@ class HTTPGenerator(Generator):
         try:
             return self._request(method, path_template.format(session_id), **kwargs)
         except RemoteSessionLost as exc:
-            if not self.recover_session or self._recovering:
+            if not self.recover_session:
                 raise
             self._session_id = None
             warnings.warn(
                 f"the remote generator session is gone ({exc}); recreating it "
                 f"from {self._synced_description()} and the local data"
             )
-            self._recovering = True
-            try:
-                session_id = self._ensure_session()
-                return self._request(method, path_template.format(session_id), **kwargs)
-            finally:
-                self._recovering = False
+            session_id = self._ensure_session()
+            return self._request(method, path_template.format(session_id), **kwargs)
 
     def _synced_description(self) -> str:
         if self._synced_at_step is None:
@@ -382,33 +322,11 @@ class HTTPGenerator(Generator):
             )
         return f"the state synced after step {self._synced_at_step}"
 
-    def _warn_if_mirror_edited(self) -> None:
-        if (
-            self._fingerprint is not None
-            and _fingerprint(self.generator) != self._fingerprint
-        ):
-            warnings.warn(
-                "the local copy of the remote generator was changed but not sent to "
-                f"the server; {self._apply_edit_hint()}"
-            )
-            # warn once per edit
-            self._fingerprint = _fingerprint(self.generator)
-
-    def _apply_edit_hint(self) -> str:
-        return "call `push()` to apply the change, or `pull()` to discard it"
-
-    def _session_state(self) -> dict[str, Any]:
-        """The configuration a new session is built from: what the server last
-        had, when known, so unpushed local edits do not slip in on recovery."""
-        if self._synced_state is not None:
-            return self._synced_state
-        return json.loads(
-            self.generator.to_json(serialize_torch=True, serialize_inline=True)
-        )
-
     def _ensure_session(self) -> str:
         if self._session_id is None:
-            state = self._session_state()
+            state = self._synced_state
+            if state is None:
+                state = json.loads(state_json(self.generator, include_model=False))
             response = self._request(
                 "POST",
                 "/sessions",
@@ -416,6 +334,7 @@ class HTTPGenerator(Generator):
             )
             body = response.json()
             self._start_session(body["session_id"], body.get("warnings", ()))
+            self._synced_state = state
         return self._session_id
 
     def _start_session(self, session_id: str, server_warnings=()) -> None:
@@ -424,25 +343,22 @@ class HTTPGenerator(Generator):
         finalize(), or on a deepcopy) would otherwise start empty. If the push
         fails the session is dropped again, so the next call retries from
         scratch instead of continuing against a server missing the data."""
-        for message in server_warnings:
-            warnings.warn(f"remote generator server: {message}")
-        self._session_id = session_id
-        if self.data is None or len(self.data) == 0:
-            return
         try:
-            self._request(
-                "PUT", f"/sessions/{session_id}/data", **_body("data", self.data)
-            )
-        except XoptError:
-            self._session_id = None
+            for message in server_warnings:
+                warnings.warn(f"remote generator server: {message}")
+            if self.data is not None and len(self.data):
+                self._request(
+                    "PUT", f"/sessions/{session_id}/data", **_body("data", self.data)
+                )
+        except Exception:
             try:
                 self._request("DELETE", f"/sessions/{session_id}")
             except XoptError:
                 pass
             raise
+        self._session_id = session_id
 
     def generate(self, n_candidates: int) -> list[dict]:
-        self._warn_if_mirror_edited()
         response = self._call(
             "POST", "/sessions/{}/suggest", json={"num_points": n_candidates}
         )
@@ -450,7 +366,16 @@ class HTTPGenerator(Generator):
         return response.json()["points"]
 
     def add_data(self, new_data: pd.DataFrame) -> None:
-        self._warn_if_mirror_edited()
+        """Stage restored observations locally until the first remote operation."""
+        if self._session_id is None:
+            super().add_data(new_data)
+        else:
+            self._ingest(new_data)
+
+    def ingest(self, results: list[dict]) -> None:
+        self._ingest(pd.DataFrame(results))
+
+    def _ingest(self, new_data: pd.DataFrame) -> None:
         try:
             self._call("POST", "/sessions/{}/ingest", **_body("results", new_data))
         except _TransientError as exc:
@@ -469,7 +394,6 @@ class HTTPGenerator(Generator):
             super().add_data(new_data)
         finally:
             self._syncing = False
-        self._full_pull_step = None
 
     def _push_full_data(self, data: Optional[pd.DataFrame]) -> None:
         self._call("PUT", "/sessions/{}/data", **_body("data", data))
@@ -479,7 +403,6 @@ class HTTPGenerator(Generator):
         The server keeps its data, drops the fitted model and retrains on the
         next step. With no session yet, the configuration is sent when the
         session is created, so there is nothing to do."""
-        self._fingerprint = _fingerprint(self.generator)
         if self._session_id is None:
             return
         if self._steps and self._synced_at_step != self._steps:
@@ -490,36 +413,28 @@ class HTTPGenerator(Generator):
                 "settings; the copy was not pulled after the last step, so state "
                 "the server built up since is replaced by the copy's"
             )
-        state = _config_state(self.generator)
+        state = json.loads(state_json(self.generator, include_model=False))
         response = self._call("PUT", "/sessions/{}/state", json={"state": state})
         for message in response.json().get("warnings", ()):
             warnings.warn(f"remote generator server: {message}")
         self._synced_state = state
         self._synced_at_step = self._steps
-        self._full_pull_step = None
+
+    def _reset_session(self) -> None:
+        self._session_id = None
+        self._synced_state = None
+        self._synced_at_step = None
+        self._steps = 0
 
     def finalize(self) -> None:
-        if self._session_id is None:
+        session_id = self._session_id
+        self._reset_session()
+        if session_id is None:
             return
         try:
-            self._request("DELETE", f"/sessions/{self._session_id}")
+            self._request("DELETE", f"/sessions/{session_id}")
         except XoptError as exc:
             warnings.warn(f"failed to finalize remote generator session: {exc}")
-        finally:
-            self._session_id = None
-
-    def sync_for_dump(self, include_model: bool = True) -> None:
-        # with no session there is no remote state newer than the local copy
-        if not self.pull_on_dump or self._session_id is None:
-            return
-        try:
-            self.pull(timeout=self.dump_pull_timeout, include_model=include_model)
-        except XoptError as exc:
-            warnings.warn(
-                "could not pull the remote generator state before dumping; "
-                "the dump uses the last pulled copy of the generator, which may "
-                f"be out of date: {exc}"
-            )
 
     def pull(
         self, timeout: Optional[float] = None, include_model: bool = True
@@ -535,51 +450,17 @@ class HTTPGenerator(Generator):
         )
         generator_class = get_generator_dynamic(self.generator.name)
         try:
-            mirror = generator_class.model_validate_json(response.text)
-            # `data` is excluded from the remote state dump; reuse our own synced cache
+            state = json.loads(response.text)
+            # Validators consume nested discriminator keys in place. Keep the
+            # original wire configuration intact for session recovery.
+            mirror = generator_class.model_validate(deepcopy(state))
             mirror.data = self.data
-            self._updating_mirror = True
-            try:
-                self.generator = mirror
-            finally:
-                self._updating_mirror = False
+            self.generator = mirror
         except Exception as exc:
-            # e.g. a torch.load failure, or a validator on assignment; raise
-            # XoptError so sync_for_dump() can fall back to the last pulled copy
-            # instead of breaking the dump
             raise XoptError(
                 f"failed to rebuild the remote generator state locally: {exc}"
             ) from exc
-        self._synced_state = _config_state(mirror)
+        state.pop("model", None)
+        self._synced_state = state
         self._synced_at_step = self._steps
-        self._fingerprint = _fingerprint(mirror)
-        # a copy without the model does not stand in for a full pull
-        self._full_pull_step = self._steps if include_model else None
         return mirror
-
-    def __getattr__(self, name: str) -> Any:
-        try:
-            # pydantic resolves private attrs (e.g. _session_id) through its own
-            # __getattr__; without this delegation we'd shadow that lookup entirely
-            return super().__getattr__(name)
-        except AttributeError:
-            pass
-        # only names the wrapped class defines are delegated, so `hasattr`
-        # probes and attributes of this class that failed internally never
-        # reach the server
-        # `generator` is missing on a model_construct()ed instance
-        wrapped = self.__dict__.get("generator")
-        if (
-            name.startswith("_")
-            or wrapped is None
-            or hasattr(type(self), name)
-            or not (hasattr(type(wrapped), name) or name in type(wrapped).model_fields)
-        ):
-            raise AttributeError(name)
-        if self._session_id is None:
-            # nothing on the server is newer than the local configuration
-            return getattr(self.generator, name)
-        # one pull per step: reuse the mirror until the server's state moved on
-        if self._full_pull_step != self._steps:
-            self.pull()
-        return getattr(self.generator, name)

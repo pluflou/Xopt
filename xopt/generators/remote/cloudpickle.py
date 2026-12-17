@@ -46,17 +46,6 @@ class CloudpickleHTTPGenerator(UpstreamHTTPGenerator):
             "create a new generator instead"
         )
 
-    def _apply_edit_hint(self) -> str:
-        return (
-            "CloudpickleHTTPGenerator cannot push changes; call `pull()` to discard "
-            "it, or finalize() and create a new generator"
-        )
-
-    def _session_state(self) -> dict:
-        # the cloudpickle session is created from the live object, not a state
-        # dict; recovery resends the current copy
-        return {}
-
     def pull(
         self, timeout: Optional[float] = None, include_model: bool = True
     ) -> Generator:
@@ -78,17 +67,11 @@ class CloudpickleHTTPGenerator(UpstreamHTTPGenerator):
             # Preserve upstream's local-data ownership semantics. The generator
             # model/state is remote; the client's collected data remains local.
             mirror.data = self.data
-            self._updating_mirror = True
-            try:
-                self.generator = mirror
-            finally:
-                self._updating_mirror = False
+            self.generator = mirror
         except Exception as exc:
-            # XoptError lets sync_for_dump() fall back to the last pulled copy
             raise XoptError(
                 f"failed to rebuild the remote generator state locally: {exc}"
             ) from exc
         self._synced_state = None  # recreated from the pickled copy instead
         self._synced_at_step = self._steps
-        self._full_pull_step = self._steps
         return mirror
